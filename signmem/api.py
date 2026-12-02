@@ -4,11 +4,14 @@ import shutil
 import tempfile
 
 from fastapi import FastAPI, File, UploadFile
+from fastapi.staticfiles import StaticFiles
 
 from signmem import service
+from signmem.gpx import load_gpx
 from signmem.store import connect
 
 DB = os.environ.get("SIGNMEM_DB", "data/signs.db")
+STATIC = os.path.join(os.path.dirname(__file__), "static")
 
 app = FastAPI(title="sign-memory", description="記住路牌、提前播報")
 
@@ -51,3 +54,19 @@ def ahead(lat: float, lng: float, heading: float, speed: float):
         return service.ahead(conn, lat, lng, heading, speed, service.now_utc())
     finally:
         conn.close()
+
+
+@app.get("/sample-track")
+def sample_track():
+    """模擬開車用：模擬路線的第一天（時間隔超過 10 秒就當成下一段）"""
+    points = load_gpx("data/sample_track.gpx")
+    seg = [points[0]]
+    for p in points[1:]:
+        if (p.time - seg[-1].time).total_seconds() > 10:
+            break
+        seg.append(p)
+    return [{"t": p.time.isoformat(), "lat": p.lat, "lng": p.lng} for p in seg]
+
+
+# 網頁 App：放在最後，前面的網址優先
+app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")

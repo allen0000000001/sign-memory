@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sign-memory</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #111; color: #eee; }
+  header { padding: 12px 16px; background: #222; }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 16px; margin: 20px 0 8px; }
+  .meta { font-size: 13px; color: #aaa; margin-top: 4px; }
+  main { padding: 16px; }
+  button { font-size: 16px; padding: 10px 14px; margin: 4px 6px 4px 0; border: 0; border-radius: 8px; background: #2d6cdf; color: #fff; }
+  #status { font-size: 14px; color: #aaa; margin: 8px 0; }
+  #next { background: #222; border-radius: 12px; padding: 16px; margin: 12px 0; min-height: 90px; border-left: 6px solid #444; }
+  #next .dist { font-size: 32px; color: #ffd54a; }
+  #next .en { font-size: 22px; font-weight: bold; margin-top: 4px; }
+  #next .zh { font-size: 16px; color: #ccc; }
+  .prohibit { border-left-color: #e53935 !important; }
+  .warning { border-left-color: #fbc02d !important; }
+  .info { border-left-color: #1e88e5 !important; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { background: #1b1b1b; margin: 6px 0; padding: 8px 12px; border-radius: 8px; font-size: 14px; border-left: 4px solid #444; }
+  li small { color: #999; }
+  #warn { background: #3a2a00; color: #ffd54a; padding: 8px 12px; border-radius: 8px; font-size: 13px; margin: 8px 0; }
+  #warn.old { background: #5a1010; color: #ffb4b4; }
+  .expired { opacity: 0.45; }
+</style>
+</head>
+<body>
+<header>
+  <h1>sign-memory 提前播報</h1>
+  <div class="meta" id="updated">資料：還沒下載</div>
+</header>
+<main>
+  <button id="btn-download">下載路牌資料</button>
+  <button id="btn-gps">用手機定位</button>
+  <button id="btn-sim">模擬開車</button>
+  <button id="btn-voice">測試語音</button>
+  <div id="status">還沒開始</div>
+  <div id="warn" hidden></div>
+  <div id="next">前方沒有要唸的牌子</div>
+  <h2>已下載的路牌</h2>
+  <ul id="list"></ul>
+</main>
+<script>
+// ---- 跟 Python 的 ahead.py 一樣的判斷，搬到手機上跑（下載後不用網路） ----
+const REACTION_S = 2.5, ANNOUNCE_S = 4, MIN_LEAD_M = 100;
+const AHEAD_DEG = 30, SAME_DIR_DEG = 45, MIN_SPEED = 2, TEMP_MAX_DAYS = 14;
+const STALE_DAYS = 30, RESET_M = 500;
+const R = 6371000, rad = d => d * Math.PI / 180;
+
+function distance(lat1, lng1, lat2, lng2) {
+  const dp = rad(lat2 - lat1), dl = rad(lng2 - lng1);
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(rad(lat1)) * Math.cos(rad(lat2)) * Math.sin(dl / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+function bearing(lat1, lng1, lat2, lng2) {
+  const p1 = rad(lat1), p2 = rad(lat2), dl = rad(lng2 - lng1);
+  const x = Math.sin(dl) * Math.cos(p2);
+  const y = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+  return (Math.atan2(x, y) * 180 / Math.PI + 360) % 360;
+}
+function angleDiff(a, b) { const d = Math.abs(a - b) % 360; return Math.min(d, 360 - d); }
+const leadDistance = v => Math.max(MIN_LEAD_M, v * (ANNOUNCE_S + REACTION_S));
+function isActive(s, now) {
+  if (s.sign_kind !== "temporary") return true;
+  return (now - new Date(s.last_seen)) / 86400000 <= TEMP_MAX_DAYS;
+}
+function dueSigns(signs, lat, lng, heading, speed, now) {
+  if (speed < MIN_SPEED) return [];
+  const lead = leadDistance(speed), due = [];
+  for (const s of signs) {
+    if (!isActive(s, now)) continue;
+    if (angleDiff(s.heading, heading) > SAME_DIR_DEG) continue;
+    const d = distance(lat, lng, s.lat, s.lng);
+    if (d > lead) continue;
+    if (angleDiff(bearing(lat, lng, s.lat, s.lng), heading) > AHEAD_DEG) continue;
+    due.push({ d, s });
+  }
+  return due.sort((a, b) => a.d - b.d);
+}
+
+// ---- 下載、存在手機上 ----
+let data = null;
+const $ = id => document.getElementById(id);
+
+function loadSaved() {
+  try { data = JSON.parse(localStorage.getItem("signs")); } catch (e) { data = null; }
+  showData();
+}
+async function download() {
+  try {
+    const r = await fetch("signs");
+    data = await r.json();
+    try { localStorage.setItem("signs", JSON.stringify(data)); } catch (e) {}
+    showData();
+  } catch (e) {
+    $("status").textContent = "下載失敗：" + e.message;
+  }
+}
+function showData() {
+  if (!data) return;
+  const t = data.updated_at ? new Date(data.updated_at).toLocaleString("zh-TW") : "無";
+  $("updated").textContent = `資料：${data.count} 塊路牌，最後更新 ${t}`;
+  const now = new Date();
+  $("list").innerHTML = data.signs.map(s => {
+    const off = !isActive(s, now);
+    const seen = new Date(s.last_seen).toLocaleDateString("zh-TW");
+    return `<li class="${s.level}${off ? " expired" : ""}">${s.text_en}<br><small>${s.text_zh}｜方向 ${Math.round(s.heading)}°｜看過 ${s.seen_count} 次｜最後看到 ${seen}${off ? "｜過期，不播報" : ""}</small></li>`;
+  }).join("");
+  const days = data.updated_at ? Math.floor((now - new Date(data.updated_at)) / 86400000) : null;
+  const warn = $("warn");
+  warn.hidden = false;
+  warn.className = days !== null && days > STALE_DAYS ? "old" : "";
+  warn.textContent = (days !== null && days > STALE_DAYS ? `資料已經 ${days} 天沒更新。` : "")
+    + "這些牌子是以前錄到的，路況可能已經改變（例如施工、封閉），請以實際路牌為準。";
+}
+
+// ---- 語音：用手機內建的英文語音 ----
+function speak(text) {
+  if (!("speechSynthesis" in window)) return;
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = "en-US";
+  speechSynthesis.speak(u);
+}
+function unlockSpeech() {   // 手機瀏覽器要「按過按鈕」才准講話，先講一句空的
+  if (!("speechSynthesis" in window)) return;
+  speechSynthesis.cancel();
+  speechSynthesis.speak(new SpeechSynthesisUtterance(""));
+}
+const announced = new Set();   // 這次經過已經唸過的牌子
+
+// ---- 每收到一個位置就判斷一次 ----
+let prev = null, heading = 0, speed = 0;
+
+function onPosition(lat, lng, t, source) {
+  if (prev) {
+    const d = distance(prev.lat, prev.lng, lat, lng), dt = (t - prev.t) / 1000;
+    if (dt > 0) speed = d / dt;
+    if (d > 1) heading = bearing(prev.lat, prev.lng, lat, lng);
+  }
+  prev = { lat, lng, t };
+  $("status").textContent =
+    `${source}｜${lat.toFixed(5)}, ${lng.toFixed(5)}｜方向 ${Math.round(heading)}°｜時速 ${Math.round(speed * 3.6)} 公里`;
+  if (!data) return;
+  for (const s of data.signs) {   // 離開 500 公尺以上，下次經過才會再唸
+    if (announced.has(s.id) && distance(lat, lng, s.lat, s.lng) > RESET_M) announced.delete(s.id);
+  }
+  const due = dueSigns(data.signs, lat, lng, heading, speed, new Date());
+  for (const { s } of due) {
+    if (!announced.has(s.id)) { announced.add(s.id); speak(s.text_en); }
+  }
+  const box = $("next");
+  box.className = "";
+  if (due.length === 0) { box.textContent = "前方沒有要唸的牌子"; return; }
+  const { d, s } = due[0];
+  box.className = s.level;
+  box.innerHTML = `<div class="dist">還有 ${Math.round(d)} 公尺</div><div class="en">${s.text_en}</div><div class="zh">${s.text_zh}｜🔊 已播報</div>`;
+}
+
+let watchId = null, simTimer = null;
+function stopAll() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  if (simTimer) clearInterval(simTimer);
+  watchId = simTimer = null; prev = null;
+  announced.clear();
+  if ("speechSynthesis" in window) speechSynthesis.cancel();
+}
+function startGps() {
+  stopAll();
+  unlockSpeech();
+  if (!navigator.geolocation) { $("status").textContent = "這個瀏覽器不能定位"; return; }
+  $("status").textContent = "定位中…";
+  watchId = navigator.geolocation.watchPosition(
+    p => onPosition(p.coords.latitude, p.coords.longitude, p.timestamp, "手機定位"),
+    e => { $("status").textContent = "定位失敗：" + e.message; },
+    { enableHighAccuracy: true }
+  );
+}
+async function startSim() {
+  stopAll();
+  unlockSpeech();
+  const pts = await (await fetch("sample-track")).json();
+  let i = 0;
+  simTimer = setInterval(() => {   // 每 0.25 秒走一個點 = 4 倍速
+    if (i >= pts.length) { clearInterval(simTimer); $("status").textContent += "｜模擬結束"; return; }
+    const p = pts[i++];
+    onPosition(p.lat, p.lng, new Date(p.t).getTime(), `模擬 ${i}/${pts.length}`);
+  }, 250);
+}
+
+$("btn-download").onclick = download;
+$("btn-gps").onclick = startGps;
+$("btn-sim").onclick = startSim;
+$("btn-voice").onclick = () => { unlockSpeech(); speak("Road work ahead, slow down"); };
+loadSaved();
+</script>
+</body>
+</html>

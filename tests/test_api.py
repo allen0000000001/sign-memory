@@ -27,3 +27,11 @@ def test_ahead(tmp_path, monkeypatch):
     assert [s["id"] for s in r["signs"]] == [1]          # 前方 122 公尺是第一塊
     r = client.get("/ahead", params=dict(q, heading=180)).json()
     assert r["signs"] == []                              # 反方向不唸
+
+
+def test_web_app(tmp_path, monkeypatch):
+    client = make_client(tmp_path, monkeypatch)
+    r = client.get("/")
+    assert "sign-memory" in r.text                       # 網頁打得開
+    pts = client.get("/sample-track").json()
+    assert len(pts) == 151                               # 150 秒，每秒一個點
